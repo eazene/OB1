@@ -723,7 +723,7 @@ app.post("/thought/:id/reflection", async (c) => {
   return c.json(data, 200, corsHeaders);
 });
 
-// ── Smart Ingest wiring ─────────────────────────────────────────────────────
+// ── Smart Ingest wiring ──────────────────────────────────────────────────────────────────────────────
 // These routes proxy the dashboard's "Add to Brain" extract path to the
 // deployed `smart-ingest` Edge Function and expose the ingestion_jobs /
 // ingestion_items pipeline tables. The gateway calls smart-ingest
@@ -805,6 +805,18 @@ app.post("/ingest", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const text = String(body.text || "").trim();
   if (!text) return c.json({ error: "text is required" }, 400, corsHeaders);
+
+  // Capture-source provenance: clients like the Chrome capture extension send
+  // a source_metadata block (conversation IDs, model, page URL, platform,
+  // client-side content fingerprint). Forward it to smart-ingest — which
+  // spreads it into the persisted thought metadata — instead of overwriting
+  // it with the dashboard block. Plain {text} callers (dashboard "Add to
+  // Brain") keep the old defaults exactly.
+  const callerMetadata =
+    body.source_metadata && typeof body.source_metadata === "object" && !Array.isArray(body.source_metadata)
+      ? body.source_metadata as Record<string, unknown>
+      : null;
+
   try {
     // smart-ingest runs the same check; refusing here keeps the text inside this gateway.
     refuseRestricted({ metadata: body });
@@ -815,7 +827,7 @@ app.post("/ingest", async (c) => {
       skip_classification: body.skip_classification,
       source_label: body.source_label ?? "dashboard",
       source_type: body.source_type ?? "dashboard_ingest",
-      source_metadata: { source_client: "dashboard", capture_mode: "add_to_brain" },
+      source_metadata: callerMetadata ?? { source_client: "dashboard", capture_mode: "add_to_brain" },
     });
     return c.json(data, status as ContentfulStatusCode, corsHeaders);
   } catch (error) {

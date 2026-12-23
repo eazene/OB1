@@ -323,6 +323,35 @@ Deno.test("ingest hands ordinary captures to smart-ingest", async () => {
   assert.equal(calls[0].body.source_type, "codex_ambient");
 });
 
+Deno.test("ingest forwards the caller's source_metadata untouched", async () => {
+  // The shape the Chrome capture extension sends.
+  const source_metadata = {
+    platform: "claude",
+    conversation_id: "3f2b8c1e-5d4a-4c6b-9e7f-0a1b2c3d4e5f",
+    model: "m",
+    page_url: "https://claude.ai/chat/3f2b8c1e-5d4a-4c6b-9e7f-0a1b2c3d4e5f",
+    extension_capture_mode: "manual",
+    content_fingerprint: "ab".repeat(32),
+  };
+  reset();
+  const r = await send("POST", "/ingest", { text: "plain note", source_metadata });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(calls[0].body.source_metadata, source_metadata);
+});
+
+Deno.test("ingest keeps the dashboard defaults for plain text callers", async () => {
+  for (const extra of [{}, { source_metadata: null }, { source_metadata: "x" }, { source_metadata: ["x"] }]) {
+    reset();
+    assert.equal((await send("POST", "/ingest", { text: "plain note", ...extra })).status, 200);
+    assert.deepEqual(calls[0].body, {
+      text: "plain note",
+      source_label: "dashboard",
+      source_type: "dashboard_ingest",
+      source_metadata: { source_client: "dashboard", capture_mode: "add_to_brain" },
+    });
+  }
+});
+
 Deno.test("a smart-ingest refusal reaches the capture hook with its status and reason", async () => {
   reset();
   ingestReply = { status: 403, body: { error: "Input contains restricted content (x)" } };
