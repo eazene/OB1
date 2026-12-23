@@ -59,7 +59,7 @@ function matches(row: Row, params: URLSearchParams): boolean {
 function rpc(name: string, args: Row): unknown {
   if (name === "match_thoughts") return rows.map((r) => ({ id: r.id, similarity: 0.9 }));
   if (name === "upsert_thought") return { id: OPEN, fingerprint: "f" };
-  if (name === "get_thought_connections") return [{ id: OPEN, shared_topics: ["topic"] }];
+  if (name === "get_thought_connections") return rows.map((r) => ({ id: r.id, preview: r.content }));
   if (name === "brain_stats_aggregate") return { total: args.p_exclude_restricted === true ? 1 : 2 };
   if (name === "search_thoughts_text") {
     const hits = rows.filter((r) => String(r.content).includes(String(args.p_query)));
@@ -215,6 +215,15 @@ Deno.test("stats and connections always ask the database to exclude restricted",
   assert.equal(call?.body.p_exclude_restricted, true);
 });
 
+Deno.test("connections drop rows the database filter does not know are restricted", async () => {
+  for (const row of Object.values(HIDDEN_ROWS)) {
+    reset([thought(), structuredClone(row)]);
+    const r = await send("GET", `/thought/${OPEN}/connections`);
+    assert.ok(!r.text.includes("PRIVATE"), r.text);
+    assert.equal(r.json.connections.length, 1);
+  }
+});
+
 Deno.test("text search pages stay full and complete around hidden rows", async () => {
   const many = Array.from({ length: 250 }, (_, i) =>
     i % 50 === 0 ? hidden({ id: `h${i}` }) : thought({ id: `v${i}`, content: `needle ${i}` }));
@@ -302,11 +311,13 @@ Deno.test("update and reflection refuse secrets and restricted tiers", async () 
 });
 
 Deno.test("update refuses a thought marked restricted between read and write", async () => {
-  reset([thought()]);
-  onRead = () => rows[0].sensitivity_tier = "restricted";
-  const r = await send("PUT", `/thought/${OPEN}`, { content: "edit" });
-  assert.equal(r.status, 409, r.text);
-  assert.equal(rows[0].content, "needle in the open");
+  for (const mark of [{ sensitivity_tier: "restricted" }, { metadata: { sensitivity_tier: "restricted" } }]) {
+    reset([thought()]);
+    onRead = () => Object.assign(rows[0], mark);
+    const r = await send("PUT", `/thought/${OPEN}`, { content: "edit" });
+    assert.equal(r.status, 409, r.text);
+    assert.equal(rows[0].content, "needle in the open");
+  }
 });
 
 Deno.test("ordinary reads and writes still work", async () => {

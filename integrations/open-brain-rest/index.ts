@@ -159,12 +159,12 @@ function isRestricted(row: { sensitivity_tier?: unknown; metadata?: Record<strin
   return tierBlocked(row.sensitivity_tier) || tierBlocked(row.metadata?.sensitivity_tier);
 }
 
+const METADATA_TIER_PERMITTED =
+  `metadata->>sensitivity_tier.is.null,metadata->>sensitivity_tier.in.(${PERMITTED_TIERS.join(",")})`;
+
 // deno-lint-ignore no-explicit-any
 function onlyPermitted(query: any) {
-  const tiers = PERMITTED_TIERS.join(",");
-  return query
-    .in("sensitivity_tier", PERMITTED_TIERS)
-    .or(`metadata->>sensitivity_tier.is.null,metadata->>sensitivity_tier.in.(${tiers})`);
+  return query.in("sensitivity_tier", PERMITTED_TIERS).or(METADATA_TIER_PERMITTED);
 }
 
 /** True when the thought is restricted, or when that could not be checked. */
@@ -576,9 +576,9 @@ app.put("/thought/:id", async (c) => {
       update.status_updated_at = new Date().toISOString();
     }
 
-    // Only write if the tier is still the one checked above.
+    // Only write if the thought is still not restricted.
     const tier = (existing as DbThought).sensitivity_tier ?? null;
-    const target = supabase.from("thoughts").update(update).eq("id", id);
+    const target = supabase.from("thoughts").update(update).eq("id", id).or(METADATA_TIER_PERMITTED);
     const { data: updated, error } = await (tier === null ? target.is("sensitivity_tier", null) : target.eq("sensitivity_tier", tier))
       .select("id")
       .maybeSingle();
@@ -672,7 +672,15 @@ app.get("/thought/:id/connections", async (c) => {
     p_limit: limit,
     p_exclude_restricted: true,
   });
-  if (!error && data) return c.json({ connections: data }, 200, corsHeaders);
+  if (!error && data) {
+    // The RPC hides only the exact column value "restricted", so check each row here too.
+    const rows = await getStructuredRows(data.map((item: { id: string }) => item.id));
+    const connections = data.filter((item: { id: string }) => {
+      const row = rows.get(item.id);
+      return row && !isRestricted(row);
+    });
+    return c.json({ connections }, 200, corsHeaders);
+  }
   return c.json({ connections: [] }, 200, corsHeaders);
 });
 
