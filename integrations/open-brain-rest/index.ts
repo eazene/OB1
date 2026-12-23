@@ -152,8 +152,8 @@ function stringMeta(metadata: Record<string, unknown>, key: string): string | nu
 const PERMITTED_TIERS = ["standard", "personal"];
 
 function tierBlocked(value: unknown) {
-  const tier = String(value ?? "").trim();
-  return tier !== "" && !PERMITTED_TIERS.includes(tier);
+  if (value === null || value === undefined || value === "") return false;
+  return typeof value !== "string" || !PERMITTED_TIERS.includes(value);
 }
 
 function isRestricted(row: { sensitivity_tier?: unknown; metadata?: Record<string, unknown> | null }) {
@@ -166,6 +166,12 @@ const METADATA_TIER_PERMITTED =
 // deno-lint-ignore no-explicit-any
 function onlyPermitted(query: any) {
   return query.in("sensitivity_tier", PERMITTED_TIERS).or(METADATA_TIER_PERMITTED);
+}
+
+// A larger number would shift by one when a restricted thought matches, so search
+// totals say only whether there is another page. Exact on the last page.
+function visibleTotal(count: number, pageEnd: number) {
+  return Math.min(count, pageEnd + 1);
 }
 
 /** True when the thought is restricted, or when that could not be checked. */
@@ -382,13 +388,14 @@ async function semanticSearch(body: z.infer<typeof searchSchema>) {
     .map((item, index) => normalizeThought(item.row, { similarity: item.match.similarity, rank: index + 1 }));
 
   const offset = (body.page - 1) * body.limit;
+  const total = visibleTotal(ordered.length, offset + body.limit);
   return {
     results: ordered.slice(offset, offset + body.limit),
     count: Math.min(body.limit, Math.max(0, ordered.length - offset)),
-    total: ordered.length,
+    total,
     page: body.page,
     per_page: body.limit,
-    total_pages: Math.max(1, Math.ceil(ordered.length / body.limit)),
+    total_pages: Math.max(1, Math.ceil(total / body.limit)),
     mode: "semantic",
   };
 }
@@ -397,9 +404,10 @@ async function textSearch(body: z.infer<typeof searchSchema>) {
   const offset = (body.page - 1) * body.limit;
   // The RPC cannot filter by tier and its total_count includes restricted matches, so
   // read from the top until the page plus one row is filled, counting visible rows only.
-  // `total` is exact once matches run out; before that it means "at least this many".
+  // Ranks can shift between batches, so skip rows already seen.
   const batch = 100;
   const visible: Array<DbThought & { rank: number }> = [];
+  const seen = new Set<string>();
   let rpcFailed = false;
   for (let start = 0, more = true; more && visible.length <= offset + body.limit; start += batch) {
     const { data, error } = await supabase.rpc("search_thoughts_text", {
@@ -412,19 +420,23 @@ async function textSearch(body: z.infer<typeof searchSchema>) {
       rpcFailed = true;
       break;
     }
-    visible.push(...(data as Array<DbThought & { rank: number }>).filter((row) => !isRestricted(row)));
+    for (const row of data as Array<DbThought & { rank: number }>) {
+      if (!seen.has(row.id) && !isRestricted(row)) visible.push(row);
+      seen.add(row.id);
+    }
     more = data.length === batch;
   }
 
   if (!rpcFailed) {
     const rows = visible.slice(offset, offset + body.limit).map((row) => normalizeThought(row, { rank: row.rank }));
+    const total = visibleTotal(visible.length, offset + body.limit);
     return {
       results: rows,
       count: rows.length,
-      total: visible.length,
+      total,
       page: body.page,
       per_page: body.limit,
-      total_pages: Math.max(1, Math.ceil(visible.length / body.limit)),
+      total_pages: Math.max(1, Math.ceil(total / body.limit)),
       mode: "text",
     };
   }
@@ -693,7 +705,7 @@ app.get("/thought/:id/reflection", async (c) => {
     .eq("thought_id", c.req.param("id"))
     .order("created_at", { ascending: false });
   if (error) return c.json({ reflections: [] }, 200, corsHeaders);
-  return c.json({ reflections: data || [] }, 200, corsHeaders);
+  return c.json({ reflections: (data || []).filter((row) => !isRestricted(row)) }, 200, corsHeaders);
 });
 
 app.post("/thought/:id/reflection", async (c) => {
@@ -738,7 +750,8 @@ app.get("/ingestion-jobs", async (c) => {
     .order("created_at", { ascending: false })
     .limit(limit);
   if (error) return c.json({ error: error.message }, 500, corsHeaders);
-  return c.json({ jobs: data ?? [], count: (data ?? []).length }, 200, corsHeaders);
+  const jobs = (data ?? []).filter((job) => !isRestricted(job));
+  return c.json({ jobs, count: jobs.length }, 200, corsHeaders);
 });
 
 app.get("/ingestion-jobs/:id", async (c) => {
@@ -751,13 +764,26 @@ app.get("/ingestion-jobs/:id", async (c) => {
     .maybeSingle();
   if (jobErr) return c.json({ error: jobErr.message }, 500, corsHeaders);
   if (!job) return c.json({ error: "Job not found" }, 404, corsHeaders);
+  if (isRestricted(job)) return c.json({ error: "Restricted job" }, 403, corsHeaders);
   const { data: items, error: itemsErr } = await supabase
     .from("ingestion_items")
     .select("*")
     .eq("job_id", id)
     .order("id", { ascending: true });
   if (itemsErr) return c.json({ error: itemsErr.message }, 500, corsHeaders);
-  return c.json({ job, items: (items ?? []).filter((item) => !isRestricted(item)) }, 200, corsHeaders);
+  // An item repeats text from the thoughts it links to, so it is hidden when they are.
+  const linkedIds = (item: Record<string, unknown>) =>
+    [item.matched_thought_id, item.result_thought_id].filter(Boolean).map(String);
+  const linked = await getStructuredRows([...new Set((items ?? []).flatMap(linkedIds))]);
+  const visible = (items ?? []).filter((item) =>
+    !isRestricted(item) &&
+    !restrictedReasonInMetadata({ content: item.extracted_content, metadata: item.metadata }) &&
+    linkedIds(item).every((thoughtId) => {
+      const row = linked.get(thoughtId);
+      return !row || !isRestricted(row); // a deleted thought is not restricted
+    })
+  );
+  return c.json({ job, items: visible }, 200, corsHeaders);
 });
 
 app.post("/ingestion-jobs/:id/execute", async (c) => {
@@ -782,6 +808,7 @@ app.post("/ingest", async (c) => {
   try {
     // smart-ingest runs the same check; refusing here keeps the text inside this gateway.
     refuseRestricted({ metadata: body });
+    refuseRestricted({ metadata: body.metadata });
     const { status, data } = await callSmartIngest("", {
       text,
       dry_run: body.dry_run,

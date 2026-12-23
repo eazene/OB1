@@ -17,6 +17,10 @@ let calls: Call[] = [];
 let extracted: Row = {};
 let rpcMissing = false;
 let ingestReply: { status: number; body: Row } = { status: 200, body: {} };
+let jobRow: Row = {};
+let items: Row[] = [];
+let reflections: Row[] = [];
+let shiftedRows = 0;
 let onRead: (() => void) | undefined;
 
 for (
@@ -64,7 +68,8 @@ function rpc(name: string, args: Row): unknown {
   if (name === "brain_stats_aggregate") return { total: args.p_exclude_restricted === true ? 1 : 2 };
   if (name === "search_thoughts_text") {
     const hits = rows.filter((r) => String(r.content).includes(String(args.p_query)));
-    const start = Number(args.p_offset);
+    // shiftedRows imitates ranks moving between batches, so rows repeat.
+    const start = Math.max(0, Number(args.p_offset) - shiftedRows);
     return hits.slice(start, start + Number(args.p_limit)).map((r) => ({ ...r, rank: 1, total_count: hits.length }));
   }
   throw new Error(`unexpected rpc ${name}`);
@@ -84,21 +89,15 @@ globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => 
   if (url.pathname.startsWith("/functions/v1/smart-ingest")) {
     return Response.json(ingestReply.body, { status: ingestReply.status });
   }
-  if (url.pathname === "/rest/v1/ingestion_jobs") return Response.json([{ id: 7 }]);
-  if (url.pathname === "/rest/v1/ingestion_items") {
-    return Response.json([
-      { id: 1, extracted_content: "open fact", metadata: {} },
-      { id: 2, extracted_content: "PRIVATE fact", metadata: { sensitivity_tier: "restricted" } },
-    ]);
-  }
+  if (url.pathname === "/rest/v1/ingestion_jobs") return Response.json([jobRow]);
+  if (url.pathname === "/rest/v1/ingestion_items") return Response.json(items);
   if (url.pathname.startsWith("/rest/v1/rpc/")) {
     if (rpcMissing) return Response.json({ message: "no such function" }, { status: 404 });
     return Response.json(rpc(url.pathname.split("/").pop()!, body));
   }
   const single = req.headers.get("accept")?.includes("vnd.pgrst.object");
   if (url.pathname === "/rest/v1/reflections") {
-    const row = { id: "r1", conclusion: "PRIVATE" };
-    return Response.json(single ? row : [row]);
+    return Response.json(single ? reflections[0] : reflections);
   }
   const found = rows.filter((r) => matches(r, url.searchParams));
   if (req.method === "PATCH") for (const r of found) Object.assign(r, body);
@@ -139,6 +138,10 @@ function reset(next: Row[] = []) {
   rpcMissing = false;
   ingestReply = { status: 200, body: { job_id: 7, status: "complete" } };
   onRead = undefined;
+  jobRow = { id: 7 };
+  items = [];
+  reflections = [{ id: "r1", conclusion: "fine", metadata: {} }];
+  shiftedRows = 0;
 }
 
 async function send(method: string, path: string, body?: unknown) {
@@ -239,17 +242,33 @@ Deno.test("connections drop rows the database filter does not know are restricte
 Deno.test("text search pages stay full and complete around hidden rows", async () => {
   const many = Array.from({ length: 250 }, (_, i) =>
     i % 50 === 0 ? hidden({ id: `h${i}` }) : thought({ id: `v${i}`, content: `needle ${i}` }));
-  const seen: string[] = [];
-  let page = 1;
-  for (let pages = 1; page <= pages; page++) {
-    reset(structuredClone(many));
-    const r = await send("POST", "/search", { query: "needle", mode: "text", limit: 100, page });
-    assert.ok(!r.text.includes("PRIVATE"));
-    seen.push(...r.json.results.map((t: Row) => t.id));
-    pages = r.json.total_pages;
+  for (const shift of [0, 5]) {
+    const seen: string[] = [];
+    for (const [page, count, total] of [[1, 100, 101], [2, 100, 201], [3, 45, 245]]) {
+      reset(structuredClone(many));
+      shiftedRows = shift;
+      const r = await send("POST", "/search", { query: "needle", mode: "text", limit: 100, page });
+      assert.ok(!r.text.includes("PRIVATE"));
+      assert.equal(r.json.results.length, count);
+      assert.equal(r.json.total, total);
+      seen.push(...r.json.results.map((t: Row) => t.id));
+    }
+    assert.equal(new Set(seen).size, 245);
   }
-  assert.equal(new Set(seen).size, 245);
-  assert.equal(seen.length, 245);
+});
+
+Deno.test("search totals are the same with and without a hidden match", async () => {
+  const open = Array.from({ length: 99 }, (_, i) => thought({ id: `v${i}` }));
+  for (const mode of ["text", "semantic"]) {
+    const answers = [];
+    for (const set of [open, [hidden(), ...open]]) {
+      reset(structuredClone(set));
+      const { total, total_pages, count } = (await send("POST", "/search", { query: "needle", mode, limit: 25 })).json;
+      answers.push({ total, total_pages, count });
+    }
+    assert.deepEqual(answers[0], { total: 26, total_pages: 2, count: 25 });
+    assert.deepEqual(answers[1], answers[0], mode);
+  }
 });
 
 Deno.test("capture refuses restricted content, tiers and secrets before storing or sending anything", async () => {
@@ -260,6 +279,8 @@ Deno.test("capture refuses restricted content, tiers and secrets before storing 
       { content: "ok", source_type: SECRET },
       { content: "ok", sensitivity_tier: "restricted" },
       { content: "ok", sensitivity_tier: "Restricted" },
+      { content: "ok", sensitivity_tier: " standard " },
+      { content: "ok", metadata: { sensitivity_tier: ["standard"] } },
       { content: "ok", sensitivity_tier: "standard", metadata: { sensitivity_tier: "restricted" } },
     ]
   ) {
@@ -311,11 +332,35 @@ Deno.test("a smart-ingest refusal reaches the capture hook with its status and r
 });
 
 Deno.test("job details leave restricted items out", async () => {
-  reset();
+  reset([thought(), hidden()]);
+  items = [
+    { id: 1, extracted_content: "open fact", metadata: {}, matched_thought_id: OPEN, result_thought_id: null },
+    { id: 2, extracted_content: "PRIVATE a", metadata: { sensitivity_tier: "restricted" } },
+    { id: 3, extracted_content: "PRIVATE b", metadata: {}, result_thought_id: HIDDEN },
+    { id: 4, extracted_content: "PRIVATE c", metadata: {}, matched_thought_id: HIDDEN },
+    { id: 5, extracted_content: `PRIVATE ${SECRET}`, metadata: {} },
+  ];
   const r = await send("GET", "/ingestion-jobs/7");
   assert.equal(r.status, 200, r.text);
-  assert.equal(r.json.items.length, 1);
+  assert.deepEqual(r.json.items.map((i: Row) => i.id), [1]);
   assert.ok(!r.text.includes("PRIVATE"));
+});
+
+Deno.test("restricted jobs and reflections are left out", async () => {
+  reset([thought()]);
+  jobRow = { id: 7, source_label: "PRIVATE", metadata: { sensitivity_tier: "restricted" } };
+  reflections.push({ id: "r2", conclusion: "PRIVATE", metadata: { sensitivity_tier: "restricted" } });
+  assert.equal((await send("GET", "/ingestion-jobs")).json.count, 0);
+  assert.equal((await send("GET", "/ingestion-jobs/7")).status, 403);
+  assert.equal((await send("GET", `/thought/${OPEN}/reflection`)).json.reflections.length, 1);
+});
+
+Deno.test("ingest refuses a restricted label instead of dropping it", async () => {
+  for (const body of [{ sensitivity_tier: "restricted" }, { metadata: { sensitivity_tier: "restricted" } }]) {
+    reset();
+    assert.equal((await send("POST", "/ingest", { text: "plain note", ...body })).status, 403);
+    assert.equal(calls.length, 0);
+  }
 });
 
 Deno.test("ingest refuses secrets with 403, not a retryable 500", async () => {
