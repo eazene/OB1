@@ -818,9 +818,16 @@ app.post("/ingest", async (c) => {
       : null;
 
   try {
-    // smart-ingest runs the same check; refusing here keeps the text inside this gateway.
-    refuseRestricted({ metadata: body });
-    refuseRestricted({ metadata: body.metadata });
+    // smart-ingest reads either key as the tier of every thought it stores. No client
+    // needs that, so any value is refused.
+    if (callerMetadata && ("sensitivity_tier" in callerMetadata || "sensitivity" in callerMetadata)) {
+      throw new RestrictedError("Refused: source_metadata may not set a sensitivity tier.");
+    }
+    // smart-ingest runs the same secret check; refusing here keeps the text inside this
+    // gateway. Only forwarded fields are scanned, so nothing else can block a capture.
+    const { source_label, source_type } = body;
+    refuseRestricted({ metadata: { text, source_label, source_type, source_metadata: callerMetadata } });
+    if (isRestricted(body)) throw new RestrictedError("Refused: restricted content (restricted_tier) cannot be stored through this gateway.");
     const { status, data } = await callSmartIngest("", {
       text,
       dry_run: body.dry_run,

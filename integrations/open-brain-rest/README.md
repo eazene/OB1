@@ -56,6 +56,7 @@ The gateway serves and stores only the `standard` and `personal` tiers. There is
 - Lists, search, stats, duplicates and connections leave restricted thoughts out. Opening one by ID, or its connections or reflections, returns `403`.
 - Capture, ingest, update and reflection writes return `403` when they contain a secret (key, password, SSN, card number), set a restricted tier, or target a restricted thought. Nothing is stored or sent to the AI provider.
 - Search `total` counts only up to one row past the current page, because a full count would reveal restricted matches. It is exact on the last page.
+- `/ingest` forwards a client's `source_metadata` to `smart-ingest`, but returns `403` if it contains `sensitivity_tier` or `sensitivity`, whatever the value.
 - `DELETE /thought/:id` does not check the tier.
 
 `sensitivity.ts` is a copy of the check the MCP servers use; keep the copies identical.

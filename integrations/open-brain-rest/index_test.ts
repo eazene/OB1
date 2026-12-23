@@ -352,6 +352,35 @@ Deno.test("ingest keeps the dashboard defaults for plain text callers", async ()
   }
 });
 
+Deno.test("ingest refuses source_metadata that sets a tier", async () => {
+  // smart-ingest reads both keys as a tier for every thought it stores.
+  for (const key of ["sensitivity_tier", "sensitivity"]) {
+    for (const value of ["restricted", "Restricted", "personal", "standard", "made-up", "", null, ["restricted"]]) {
+      reset();
+      const r = await send("POST", "/ingest", { text: "plain note", source_metadata: { platform: "claude", [key]: value } });
+      assert.equal(r.status, 403, `${key}=${JSON.stringify(value)}: ${r.text}`);
+      assert.equal(calls.length, 0);
+    }
+  }
+});
+
+Deno.test("ingest refuses a secret in any forwarded field", async () => {
+  for (const extra of [{ source_metadata: { a: [{ b: SECRET }] } }, { source_label: SECRET }, { source_type: SECRET }]) {
+    reset();
+    const r = await send("POST", "/ingest", { text: "plain note", ...extra });
+    assert.equal(r.status, 403, r.text);
+    assert.equal(calls.length, 0);
+    assert.ok(!r.text.includes(SECRET));
+  }
+});
+
+Deno.test("ingest does not refuse a capture over a field it never forwards", async () => {
+  reset();
+  const r = await send("POST", "/ingest", { text: "plain note", import_key: "claude:123456789" });
+  assert.equal(r.status, 200, r.text);
+  assert.ok(!("import_key" in calls[0].body));
+});
+
 Deno.test("a smart-ingest refusal reaches the capture hook with its status and reason", async () => {
   reset();
   ingestReply = { status: 403, body: { error: "Input contains restricted content (x)" } };
