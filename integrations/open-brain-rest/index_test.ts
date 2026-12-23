@@ -345,6 +345,8 @@ Deno.test("ingest keeps the dashboard defaults for plain text callers", async ()
     assert.equal((await send("POST", "/ingest", { text: "plain note", ...extra })).status, 200);
     assert.deepEqual(calls[0].body, {
       text: "plain note",
+      dry_run: false,
+      skip_classification: false,
       source_label: "dashboard",
       source_type: "dashboard_ingest",
       source_metadata: { source_client: "dashboard", capture_mode: "add_to_brain" },
@@ -365,12 +367,32 @@ Deno.test("ingest refuses source_metadata that sets a tier", async () => {
 });
 
 Deno.test("ingest refuses a secret in any forwarded field", async () => {
-  for (const extra of [{ source_metadata: { a: [{ b: SECRET }] } }, { source_label: SECRET }, { source_type: SECRET }]) {
+  for (
+    const extra of [
+      { source_metadata: { a: [{ b: SECRET }] } },
+      { source_metadata: { [SECRET]: "x" } },
+      { source_label: SECRET },
+      { source_type: SECRET },
+    ]
+  ) {
     reset();
     const r = await send("POST", "/ingest", { text: "plain note", ...extra });
     assert.equal(r.status, 403, r.text);
     assert.equal(calls.length, 0);
     assert.ok(!r.text.includes(SECRET));
+  }
+});
+
+Deno.test("ingest forwards its two flags only as booleans", async () => {
+  // Neither flag is scanned for secrets, so no other value may pass through.
+  for (const flag of ["dry_run", "skip_classification"]) {
+    for (const value of [true, false, SECRET, { k: SECRET }, [SECRET], "true", 1, null]) {
+      reset();
+      const r = await send("POST", "/ingest", { text: "plain note", [flag]: value });
+      assert.equal(r.status, 200, r.text);
+      assert.equal(calls[0].body[flag], value === true, `${flag}=${JSON.stringify(value)}`);
+      assert.ok(!JSON.stringify(calls[0].body).includes(SECRET));
+    }
   }
 });
 

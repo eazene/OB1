@@ -830,8 +830,9 @@ app.post("/ingest", async (c) => {
     if (isRestricted(body)) throw new RestrictedError("Refused: restricted content (restricted_tier) cannot be stored through this gateway.");
     const { status, data } = await callSmartIngest("", {
       text,
-      dry_run: body.dry_run,
-      skip_classification: body.skip_classification,
+      // Not scanned above, so only a boolean may pass. smart-ingest acts on nothing but true.
+      dry_run: body.dry_run === true,
+      skip_classification: body.skip_classification === true,
       source_label: body.source_label ?? "dashboard",
       source_type: body.source_type ?? "dashboard_ingest",
       source_metadata: callerMetadata ?? { source_client: "dashboard", capture_mode: "add_to_brain" },
