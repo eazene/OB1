@@ -48,6 +48,23 @@ The function expects `thoughts.id` to be a UUID. The dashboard now treats though
 | `/ingestion-jobs` | GET | Smart-ingest placeholder for dashboard compatibility |
 | `/ingest` | POST | Current v1 fallback captures input as one thought |
 
+## Restricted Thoughts
+
+The gateway serves and stores only the `standard` and `personal` tiers. There is no opt-out: `exclude_restricted` is ignored if a client still sends it.
+
+- Lists, search, stats, duplicates and connections leave restricted thoughts out. Opening one by ID, or its connections or reflections, returns `403`.
+- Capture, ingest, update and reflection writes return `403` when they contain a secret (key, password, SSN, card number), set a restricted tier, or target a restricted thought. Nothing is stored or sent to the AI provider.
+- Text search `total` is exact once matches run out. Until then it means "at least this many", because the database count would include restricted matches.
+- `DELETE /thought/:id` does not check the tier.
+
+`sensitivity.ts` is a copy of the check the MCP servers use; keep the copies identical.
+
+Run the tests from this folder (Deno 2, no secrets, no live calls):
+
+```bash
+deno test --allow-env --allow-read --allow-sys --no-lock --no-check
+```
+
 ## Deploy
 
 From a Supabase workdir, copy or symlink this folder to `supabase/functions/open-brain-rest`, then deploy:

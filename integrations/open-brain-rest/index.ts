@@ -4,6 +4,8 @@ import { Hono } from "hono";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
 
+import { restrictedReasonInMetadata } from "./sensitivity.ts";
+
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const OPENROUTER_API_KEY = Deno.env.get("OPENROUTER_API_KEY") || "";
@@ -79,7 +81,6 @@ const searchSchema = z.object({
   limit: z.number().int().min(1).max(100).default(25),
   page: z.number().int().min(1).default(1),
   threshold: z.number().min(0).max(1).default(0.35),
-  exclude_restricted: z.boolean().default(true),
 });
 
 const reflectionSchema = z.object({
@@ -145,21 +146,61 @@ function stringMeta(metadata: Record<string, unknown>, key: string): string | nu
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-function isRestricted(row: DbThought | NormalizedThought) {
-  const metadata = "metadata" in row ? row.metadata || {} : {};
-  return row.sensitivity_tier === "restricted" || stringMeta(metadata, "sensitivity_tier") === "restricted";
+// Restricted thoughts never pass through this gateway, and no caller flag changes
+// that. Only these tiers are served or stored; an unknown tier counts as restricted.
+const PERMITTED_TIERS = ["standard", "personal"];
+
+function tierBlocked(value: unknown) {
+  const tier = String(value ?? "").trim();
+  return tier !== "" && !PERMITTED_TIERS.includes(tier);
+}
+
+function isRestricted(row: { sensitivity_tier?: unknown; metadata?: Record<string, unknown> | null }) {
+  return tierBlocked(row.sensitivity_tier) || tierBlocked(row.metadata?.sensitivity_tier);
+}
+
+// deno-lint-ignore no-explicit-any
+function onlyPermitted(query: any) {
+  const tiers = PERMITTED_TIERS.join(",");
+  return query
+    .in("sensitivity_tier", PERMITTED_TIERS)
+    .or(`metadata->>sensitivity_tier.is.null,metadata->>sensitivity_tier.in.(${tiers})`);
+}
+
+/** True when the thought is restricted, or when that could not be checked. */
+async function isHiddenThought(id: string) {
+  const { data, error } = await supabase.from("thoughts").select("sensitivity_tier, metadata").eq("id", id).maybeSingle();
+  return Boolean(error) || (data !== null && isRestricted(data));
+}
+
+class RestrictedError extends Error {}
+
+/** Refuse a write that holds a secret or a restricted tier. Names the reason, never the value. */
+function refuseRestricted(fields: { sensitivity_tier?: unknown; metadata?: Record<string, unknown> | null }) {
+  const reason = isRestricted(fields) ? "restricted_tier" : restrictedReasonInMetadata(fields);
+  if (reason) throw new RestrictedError(`Refused: restricted content (${reason}) cannot be stored through this gateway.`);
+}
+
+function failure(error: unknown, fallback: string) {
+  const status: 403 | 500 = error instanceof RestrictedError ? 403 : 500;
+  return [{ error: error instanceof Error ? error.message : fallback }, status, corsHeaders] as const;
+}
+
+// Same fingerprint as the upsert_thought RPC, which resets the tier of a row it matches.
+async function contentFingerprint(content: string) {
+  const normalized = content.replace(/\s+/g, " ").trim().toLowerCase();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function applyThoughtFilters(query: ReturnType<typeof supabase.from> extends { select: (...args: unknown[]) => infer Q } ? Q : any, url: URL) {
-  const excludeRestricted = url.searchParams.get("exclude_restricted") !== "false";
   const type = url.searchParams.get("type");
   const sourceType = url.searchParams.get("source_type");
   const status = url.searchParams.get("status");
   const importanceMin = url.searchParams.get("importance_min");
   const qualityMax = url.searchParams.get("quality_score_max");
 
-  let q = query;
-  if (excludeRestricted) q = q.neq("sensitivity_tier", "restricted");
+  let q = onlyPermitted(query);
   if (type) q = q.eq("type", type);
   if (sourceType) q = q.eq("source_type", sourceType);
   if (status) {
@@ -285,10 +326,9 @@ async function listThoughts(url: URL) {
 
 async function stats(url: URL) {
   const days = intParam(url.searchParams.get("days"), 0, 0, 3650);
-  const excludeRestricted = url.searchParams.get("exclude_restricted") !== "false";
   const { data, error } = await supabase.rpc("brain_stats_aggregate", {
     p_since_days: days,
-    p_exclude_restricted: excludeRestricted,
+    p_exclude_restricted: true,
   });
 
   if (!error && data) {
@@ -337,7 +377,7 @@ async function semanticSearch(body: z.infer<typeof searchSchema>) {
   const ordered = matches
     .map((match) => ({ match, row: rows.get(match.id) }))
     .filter((item): item is { match: { id: string; similarity: number }; row: DbThought } => Boolean(item.row))
-    .filter((item) => !body.exclude_restricted || !isRestricted(item.row))
+    .filter((item) => !isRestricted(item.row))
     .map((item, index) => normalizeThought(item.row, { similarity: item.match.similarity, rank: index + 1 }));
 
   const offset = (body.page - 1) * body.limit;
@@ -354,37 +394,49 @@ async function semanticSearch(body: z.infer<typeof searchSchema>) {
 
 async function textSearch(body: z.infer<typeof searchSchema>) {
   const offset = (body.page - 1) * body.limit;
-  const { data, error } = await supabase.rpc("search_thoughts_text", {
-    p_query: body.query,
-    p_limit: body.limit,
-    p_filter: {},
-    p_offset: offset,
-  });
+  // The RPC cannot filter by tier and its total_count includes restricted matches, so
+  // read from the top until the page plus one row is filled, counting visible rows only.
+  // `total` is exact once matches run out; before that it means "at least this many".
+  const batch = 100;
+  const visible: Array<DbThought & { rank: number }> = [];
+  let rpcFailed = false;
+  for (let start = 0, more = true; more && visible.length <= offset + body.limit; start += batch) {
+    const { data, error } = await supabase.rpc("search_thoughts_text", {
+      p_query: body.query,
+      p_limit: batch,
+      p_filter: {},
+      p_offset: start,
+    });
+    if (error || !data) {
+      rpcFailed = true;
+      break;
+    }
+    visible.push(...(data as Array<DbThought & { rank: number }>).filter((row) => !isRestricted(row)));
+    more = data.length === batch;
+  }
 
-  if (!error && data) {
-    const rows = ((data || []) as Array<DbThought & { rank: number; total_count: number }>)
-      .filter((row) => !body.exclude_restricted || !isRestricted(row))
-      .map((row) => normalizeThought(row, { rank: row.rank }));
-    const total = Number((data || [])[0]?.total_count || rows.length);
+  if (!rpcFailed) {
+    const rows = visible.slice(offset, offset + body.limit).map((row) => normalizeThought(row, { rank: row.rank }));
     return {
       results: rows,
       count: rows.length,
-      total,
+      total: visible.length,
       page: body.page,
       per_page: body.limit,
-      total_pages: Math.max(1, Math.ceil(total / body.limit)),
+      total_pages: Math.max(1, Math.ceil(visible.length / body.limit)),
       mode: "text",
     };
   }
 
-  let query = supabase.from("thoughts").select(thoughtSelect, { count: "exact" }).ilike("content", `%${body.query}%`);
-  if (body.exclude_restricted) query = query.neq("sensitivity_tier", "restricted");
+  const query = onlyPermitted(
+    supabase.from("thoughts").select(thoughtSelect, { count: "exact" }).ilike("content", `%${body.query}%`),
+  );
   const { data: fallback, error: fallbackError, count } = await query
     .order("created_at", { ascending: false })
     .range(offset, offset + body.limit - 1);
   if (fallbackError) throw new Error(fallbackError.message);
   return {
-    results: (fallback || []).map((row, index) => normalizeThought(row as DbThought, { rank: offset + index + 1 })),
+    results: (fallback || []).map((row: unknown, index: number) => normalizeThought(row as DbThought, { rank: offset + index + 1 })),
     count: (fallback || []).length,
     total: count || 0,
     page: body.page,
@@ -395,7 +447,16 @@ async function textSearch(body: z.infer<typeof searchSchema>) {
 }
 
 async function createThought(body: z.infer<typeof captureSchema>) {
+  refuseRestricted(body);
   const content = body.content.trim();
+  const { data: twin, error: twinError } = await supabase
+    .from("thoughts")
+    .select("sensitivity_tier, metadata")
+    .eq("content_fingerprint", await contentFingerprint(content))
+    .maybeSingle();
+  if (twinError) throw new Error(twinError.message);
+  if (twin && isRestricted(twin)) throw new RestrictedError("Refused: this thought is restricted.");
+
   const extracted = body.metadata ? body.metadata : await extractMetadata(content);
   const type = body.type || stringMeta(extracted, "type") || "observation";
   const sourceType = body.source_type || stringMeta(extracted, "source") || "dashboard";
@@ -405,6 +466,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
     source: sourceType,
     source_type: sourceType,
   };
+  refuseRestricted({ metadata });
 
   const [embedding, upsert] = await Promise.all([
     getEmbedding(content),
@@ -477,10 +539,9 @@ app.get("/thoughts", async (c) => {
 });
 
 app.get("/thought/:id", async (c) => {
-  const excludeRestricted = new URL(c.req.url).searchParams.get("exclude_restricted") !== "false";
   const { data, error } = await supabase.from("thoughts").select(thoughtSelect).eq("id", c.req.param("id")).single();
   if (error) return c.json({ error: error.message }, 404, corsHeaders);
-  if (excludeRestricted && isRestricted(data as DbThought)) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
+  if (isRestricted(data as DbThought)) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
   return c.json(normalizeThought(data as DbThought), 200, corsHeaders);
 });
 
@@ -488,10 +549,12 @@ app.put("/thought/:id", async (c) => {
   try {
     const parsed = updateSchema.safeParse(await c.req.json());
     if (!parsed.success) return c.json({ error: "Invalid update payload", details: parsed.error.flatten() }, 400, corsHeaders);
+    refuseRestricted(parsed.data);
 
     const id = c.req.param("id");
     const { data: existing, error: existingError } = await supabase.from("thoughts").select(thoughtSelect).eq("id", id).single();
     if (existingError) return c.json({ error: existingError.message }, 404, corsHeaders);
+    if (isRestricted(existing as DbThought)) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
 
     const metadata = {
       ...metadataOf(existing as DbThought),
@@ -513,11 +576,17 @@ app.put("/thought/:id", async (c) => {
       update.status_updated_at = new Date().toISOString();
     }
 
-    const { error } = await supabase.from("thoughts").update(update).eq("id", id);
+    // Only write if the tier is still the one checked above.
+    const tier = (existing as DbThought).sensitivity_tier ?? null;
+    const target = supabase.from("thoughts").update(update).eq("id", id);
+    const { data: updated, error } = await (tier === null ? target.is("sensitivity_tier", null) : target.eq("sensitivity_tier", tier))
+      .select("id")
+      .maybeSingle();
     if (error) return c.json({ error: error.message }, 500, corsHeaders);
+    if (!updated) return c.json({ error: "Thought changed while updating; reload and retry" }, 409, corsHeaders);
     return c.json({ id, action: "updated", message: "Thought updated" }, 200, corsHeaders);
   } catch (error) {
-    return c.json({ error: error instanceof Error ? error.message : "Update failed" }, 500, corsHeaders);
+    return c.json(...failure(error, "Update failed"));
   }
 });
 
@@ -534,7 +603,7 @@ app.post("/capture", async (c) => {
     if (!parsed.success) return c.json({ error: "Invalid capture payload", details: parsed.error.flatten() }, 400, corsHeaders);
     return c.json(await createThought(parsed.data), 200, corsHeaders);
   } catch (error) {
-    return c.json({ error: error instanceof Error ? error.message : "Capture failed" }, 500, corsHeaders);
+    return c.json(...failure(error, "Capture failed"));
   }
 });
 
@@ -597,17 +666,18 @@ app.get("/thought/:id/connections", async (c) => {
   const id = c.req.param("id");
   const url = new URL(c.req.url);
   const limit = intParam(url.searchParams.get("limit"), 20, 1, 50);
-  const excludeRestricted = url.searchParams.get("exclude_restricted") !== "false";
+  if (await isHiddenThought(id)) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
   const { data, error } = await supabase.rpc("get_thought_connections", {
     p_thought_id: id,
     p_limit: limit,
-    p_exclude_restricted: excludeRestricted,
+    p_exclude_restricted: true,
   });
   if (!error && data) return c.json({ connections: data }, 200, corsHeaders);
   return c.json({ connections: [] }, 200, corsHeaders);
 });
 
 app.get("/thought/:id/reflection", async (c) => {
+  if (await isHiddenThought(c.req.param("id"))) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
   const { data, error } = await supabase
     .from("reflections")
     .select("*")
@@ -620,6 +690,12 @@ app.get("/thought/:id/reflection", async (c) => {
 app.post("/thought/:id/reflection", async (c) => {
   const parsed = reflectionSchema.safeParse(await c.req.json());
   if (!parsed.success) return c.json({ error: "Invalid reflection payload", details: parsed.error.flatten() }, 400, corsHeaders);
+  try {
+    refuseRestricted(parsed.data);
+  } catch (error) {
+    return c.json(...failure(error, "Reflection failed"));
+  }
+  if (await isHiddenThought(c.req.param("id"))) return c.json({ error: "Restricted thought" }, 403, corsHeaders);
   const payload = { ...parsed.data, thought_id: c.req.param("id") };
   const { data, error } = await supabase.from("reflections").insert(payload).select("*").single();
   if (error) return c.json({ error: error.message }, 501, corsHeaders);
@@ -633,8 +709,12 @@ app.post("/ingest", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const text = String(body.text || "").trim();
   if (!text) return c.json({ error: "text is required" }, 400, corsHeaders);
-  const result = await createThought({ content: text, source_type: "dashboard_ingest" });
-  return c.json({ job_id: 0, status: "complete", extracted_count: 1, thought_id: result.thought_id }, 200, corsHeaders);
+  try {
+    const result = await createThought({ content: text, source_type: "dashboard_ingest" });
+    return c.json({ job_id: 0, status: "complete", extracted_count: 1, thought_id: result.thought_id }, 200, corsHeaders);
+  } catch (error) {
+    return c.json(...failure(error, "Ingest failed"));
+  }
 });
 
 Deno.serve((req) => {
