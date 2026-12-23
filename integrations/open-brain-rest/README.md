@@ -45,8 +45,9 @@ The function expects `thoughts.id` to be a UUID. The dashboard now treats though
 | `/duplicates` | GET | Near-duplicate scan |
 | `/thought/:id/connections` | GET | Metadata-overlap connections |
 | `/thought/:id/reflection` | GET/POST | Reflection reads/writes when the optional table exists |
-| `/ingestion-jobs` | GET | Smart-ingest placeholder for dashboard compatibility |
-| `/ingest` | POST | Current v1 fallback captures input as one thought |
+| `/ingestion-jobs`, `/ingestion-jobs/:id` | GET | Smart-ingest jobs and their items |
+| `/ingestion-jobs/:id/execute` | POST | Run a dry-run job through `smart-ingest` |
+| `/ingest` | POST | Hand text to the `smart-ingest` function, which extracts thoughts |
 
 ## Restricted Thoughts
 
@@ -107,4 +108,5 @@ Run without `--apply` first for a dry run. The seed writes through `/capture`, s
 
 - Duplicate review uses a local token-similarity scan in v1. It is intentionally simple and cheap for solo/small-team OB1 deployments.
 - Semantic search and capture require `OPENROUTER_API_KEY`.
-- Reflection and smart-ingest routes are compatibility surfaces. If the optional tables/workers are missing, the dashboard still works for the core thoughts/workflow/search/audit surfaces.
+- Ingest routes need the `smart-ingest` function and the `schemas/smart-ingest` tables.
+- Reflection routes are compatibility surfaces. If the optional table is missing, the dashboard still works for the core thoughts/workflow/search/audit surfaces.

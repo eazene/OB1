@@ -16,6 +16,7 @@ let rows: Row[] = [];
 let calls: Call[] = [];
 let extracted: Row = {};
 let rpcMissing = false;
+let ingestReply: { status: number; body: Row } = { status: 200, body: {} };
 let onRead: (() => void) | undefined;
 
 for (
@@ -80,6 +81,16 @@ globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => 
       ? Response.json({ data: [{ embedding: [0.1] }] })
       : Response.json({ choices: [{ message: { content: JSON.stringify(extracted) } }] });
   }
+  if (url.pathname.startsWith("/functions/v1/smart-ingest")) {
+    return Response.json(ingestReply.body, { status: ingestReply.status });
+  }
+  if (url.pathname === "/rest/v1/ingestion_jobs") return Response.json([{ id: 7 }]);
+  if (url.pathname === "/rest/v1/ingestion_items") {
+    return Response.json([
+      { id: 1, extracted_content: "open fact", metadata: {} },
+      { id: 2, extracted_content: "PRIVATE fact", metadata: { sensitivity_tier: "restricted" } },
+    ]);
+  }
   if (url.pathname.startsWith("/rest/v1/rpc/")) {
     if (rpcMissing) return Response.json({ message: "no such function" }, { status: 404 });
     return Response.json(rpc(url.pathname.split("/").pop()!, body));
@@ -126,6 +137,7 @@ function reset(next: Row[] = []) {
   calls = [];
   extracted = { type: "idea", topics: ["t"] };
   rpcMissing = false;
+  ingestReply = { status: 200, body: { job_id: 7, status: "complete" } };
   onRead = undefined;
 }
 
@@ -148,7 +160,7 @@ async function send(method: string, path: string, body?: unknown) {
 
 const writes = () =>
   calls.filter((c) =>
-    c.url.origin === DB && (["PATCH", "DELETE"].includes(c.method) ||
+    c.url.origin === DB && c.url.pathname.startsWith("/rest/v1/") && (["PATCH", "DELETE"].includes(c.method) ||
       c.method === "POST" && (c.url.pathname.endsWith("/upsert_thought") || !c.url.pathname.includes("/rpc/")))
   );
 const external = () => calls.filter((c) => c.url.origin !== DB);
@@ -273,13 +285,37 @@ Deno.test("re-capturing a restricted thought's text cannot declassify it", async
   // sha256 of "same text", the fingerprint upsert_thought computes for this content.
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("same text"));
   const content_fingerprint = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  for (const path of ["/capture", "/ingest"]) {
-    reset([hidden({ content_fingerprint })]);
-    const content = "  Same \n TEXT ";
-    const r = await send("POST", path, path === "/capture" ? { content } : { text: content });
-    assert.equal(r.status, 403, r.text);
-    assert.equal(writes().length, 0);
-  }
+  reset([hidden({ content_fingerprint })]);
+  const r = await send("POST", "/capture", { content: "  Same \n TEXT " });
+  assert.equal(r.status, 403, r.text);
+  assert.equal(writes().length, 0);
+});
+
+Deno.test("ingest hands ordinary captures to smart-ingest", async () => {
+  reset();
+  const r = await send("POST", "/ingest", { text: "plain note", source_type: "codex_ambient", source_label: "codex:x" });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.job_id, 7);
+  assert.equal(writes().length, 0, "the gateway may not store the raw transcript itself");
+  assert.equal(calls[0].url.pathname, "/functions/v1/smart-ingest");
+  assert.equal(calls[0].body.text, "plain note");
+  assert.equal(calls[0].body.source_type, "codex_ambient");
+});
+
+Deno.test("a smart-ingest refusal reaches the capture hook with its status and reason", async () => {
+  reset();
+  ingestReply = { status: 403, body: { error: "Input contains restricted content (x)" } };
+  const r = await send("POST", "/ingest", { text: "plain note" });
+  assert.equal(r.status, 403);
+  assert.match(r.json.error, /restricted content/);
+});
+
+Deno.test("job details leave restricted items out", async () => {
+  reset();
+  const r = await send("GET", "/ingestion-jobs/7");
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.items.length, 1);
+  assert.ok(!r.text.includes("PRIVATE"));
 });
 
 Deno.test("ingest refuses secrets with 403, not a retryable 500", async () => {
@@ -334,5 +370,4 @@ Deno.test("ordinary reads and writes still work", async () => {
   const r = await send("POST", "/capture", { content: "Rotate the key and store it in Bitwarden.", sensitivity_tier: "personal" });
   assert.equal(r.status, 200, r.text);
   assert.equal(rows[0].sensitivity_tier, "personal");
-  assert.equal((await send("POST", "/ingest", { text: "plain note" })).status, 200);
 });
